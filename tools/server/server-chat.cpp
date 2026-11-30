@@ -40,8 +40,55 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
             return j.contains(key) && j.at(key).is_string();
         };
 
+        auto append_tool_output = [&chatcmpl_messages](json output, const std::string & call_id) {
+            if (output.is_string()) {
+                chatcmpl_messages.push_back(json {
+                    {"content",      output},
+                    {"role",         "tool"},
+                    {"tool_call_id", call_id},
+                });
+                return;
+            }
+            if (!output.is_array()) {
+                throw std::invalid_argument("Output of tool call must be a string or array");
+            }
+            for (json & chatcmpl_output : output) {
+                if (!chatcmpl_output.contains("type")) {
+                    throw std::invalid_argument("Output of tool call missing 'type' field");
+                }
+                const auto type = chatcmpl_output.at("type");
+                if (type != "input_text" && type != "input_image") {
+                    throw std::invalid_argument("Output of tool call should be 'Input text' or 'Input image'");
+                }
+                if (type == "input_text") {
+                    chatcmpl_output["type"] = "text";
+                } else {
+                    if (!chatcmpl_output.contains("image_url")) {
+                        throw std::invalid_argument("'image_url' is required");
+                    }
+                    chatcmpl_output["type"] = "image_url";
+                    chatcmpl_output["image_url"] = json {
+                        {"url", chatcmpl_output.at("image_url")}
+                    };
+                }
+            }
+            chatcmpl_messages.push_back(json {
+                {"content",      output},
+                {"role",         "tool"},
+                {"tool_call_id", call_id},
+            });
+        };
+
         for (json item : input_value) {
             bool merge_prev = !chatcmpl_messages.empty() && chatcmpl_messages.back().value("role", "") == "assistant";
+
+            const std::string item_type = json_value(item, "type", std::string());
+            if (item_type == "additional_tools" || item_type == "compaction") {
+                // Codex persists tool-registration and opaque provider-compaction records in
+                // native rollout history. The current top-level tools are authoritative, while
+                // encrypted compaction payloads have no Chat Completions representation.
+                continue;
+            }
 
             if (exists_and_is_string(item, "content")) {
                 // #responses_create-input-input_item_list-input_message-content-text_input
@@ -188,78 +235,133 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         {"tool_calls", json::array({tool_call})}
                     });
                 }
+            } else if (exists_and_is_string(item, "input") &&
+                exists_and_is_string(item, "call_id") &&
+                exists_and_is_string(item, "name") &&
+                item_type == "custom_tool_call"
+            ) {
+                json tool_call = {
+                    {"function", json {
+                        {"arguments", json({{"input", item.at("input")}}).dump()},
+                        {"name",      item.at("name")},
+                    }},
+                    {"id",   item.at("call_id")},
+                    {"type", "function"},
+                };
+                if (merge_prev) {
+                    auto & prev_msg = chatcmpl_messages.back();
+                    if (!exists_and_is_array(prev_msg, "tool_calls")) {
+                        prev_msg["tool_calls"] = json::array();
+                    }
+                    prev_msg["tool_calls"].push_back(tool_call);
+                } else {
+                    chatcmpl_messages.push_back(json {
+                        {"role",       "assistant"},
+                        {"tool_calls", json::array({tool_call})}
+                    });
+                }
             } else if (exists_and_is_string(item, "call_id") &&
                 (exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
                 exists_and_is_string(item, "type") &&
                 item.at("type") == "function_call_output"
             ) {
                 // #responses_create-input-input_item_list-item-function_tool_call_output
-                if (item.at("output").is_string()) {
-                    chatcmpl_messages.push_back(json {
-                        {"content",      item.at("output")},
-                        {"role",         "tool"},
-                        {"tool_call_id", item.at("call_id")},
-                    });
-                } else {
-                    json chatcmpl_outputs = item.at("output");
-                    for (json & chatcmpl_output : chatcmpl_outputs) {
-                        if (!chatcmpl_output.contains("type")) {
-                            throw std::invalid_argument("Output of tool call missing 'type' field");
-                        }
-                        const auto type = chatcmpl_output.at("type");
-                        if (type != "input_text" && type != "input_image") {
-                            throw std::invalid_argument("Output of tool call should be 'Input text' or 'Input image'");
-                        }
-                        if (type == "input_text") {
-                            chatcmpl_output["type"] = "text";
-                        } else if (type == "input_image") {
-                            if (!chatcmpl_output.contains("image_url")) {
-                                throw std::invalid_argument("'image_url' is required");
-                            }
-                            chatcmpl_output["type"] = "image_url";
-                            chatcmpl_output["image_url"] = json {
-                                {"url", chatcmpl_output.at("image_url")}
-                            };
-                        }
-                    }
-                    chatcmpl_messages.push_back(json {
-                        {"content",      chatcmpl_outputs},
-                        {"role",         "tool"},
-                        {"tool_call_id", item.at("call_id")},
-                    });
-                }
+                append_tool_output(item.at("output"), item.at("call_id"));
+            } else if ((exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
+                item_type == "function_call_output" &&
+                exists_and_is_string(item, "id")
+            ) {
+                // Some native Codex namespace results retain their item id instead of a
+                // Responses call_id. Preserve the tool-role evidence with that stable id.
+                append_tool_output(item.at("output"), item.at("id"));
+            } else if ((exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
+                item_type == "custom_tool_call_output" &&
+                exists_and_is_string(item, "call_id")
+            ) {
+                append_tool_output(item.at("output"), item.at("call_id"));
             } else if (exists_and_is_array(item, "summary") &&
                 exists_and_is_string(item, "type") &&
                 item.at("type") == "reasoning") {
                 // #responses_create-input-input_item_list-item-reasoning
-
-                if (!exists_and_is_array(item, "content")) {
-                    throw std::invalid_argument("item['content'] is not an array");
+                std::string reasoning_text;
+                if (exists_and_is_array(item, "content") && !item.at("content").empty() &&
+                    exists_and_is_string(item.at("content")[0], "text")) {
+                    reasoning_text = item.at("content")[0].at("text");
+                } else {
+                    for (const json & summary : item.at("summary")) {
+                        if (!exists_and_is_string(summary, "text")) {
+                            continue;
+                        }
+                        if (!reasoning_text.empty()) {
+                            reasoning_text += "\n";
+                        }
+                        reasoning_text += summary.at("text").get<std::string>();
+                    }
                 }
-                if (item.at("content").empty()) {
-                    throw std::invalid_argument("item['content'] is empty");
-                }
-                if (!exists_and_is_string(item.at("content")[0], "text")) {
-                    throw std::invalid_argument("item['content']['text'] is not a string");
+                if (reasoning_text.empty()) {
+                    continue;
                 }
 
                 if (merge_prev) {
                     auto & prev_msg = chatcmpl_messages.back();
-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
+                    prev_msg["reasoning_content"] = reasoning_text;
                 } else {
                     chatcmpl_messages.push_back(json {
                         {"role", "assistant"},
                         {"content", json::array()},
-                        {"reasoning_content", item.at("content")[0].at("text")},
+                        {"reasoning_content", reasoning_text},
                     });
                 }
             } else {
-                throw std::invalid_argument("Cannot determine type of 'item'");
+                const std::string type = json_value(item, "type", std::string("<missing>"));
+                const std::string role = json_value(item, "role", std::string("<missing>"));
+                throw std::invalid_argument(
+                    "Cannot determine type of 'item' (type='" + type + "', role='" + role + "')");
             }
         }
     } else {
         throw std::invalid_argument("'input' must be a string or array of objects");
     }
+
+    // Responses input may contain developer messages at multiple historical
+    // positions. Many local chat templates (including Qwen3.8 Flash Next) map
+    // developer to system and require the system message to be first. Preserve
+    // every developer/system content part, in original order, in one leading
+    // system message instead of letting the template reject the restored thread.
+    json consolidated_system_content = json::array();
+    std::vector<json> non_system_messages;
+    for (json & message : chatcmpl_messages) {
+        const std::string role = json_value(message, "role", std::string());
+        if (role != "system" && role != "developer") {
+            non_system_messages.push_back(message);
+            continue;
+        }
+
+        if (message.contains("content") && message.at("content").is_string()) {
+            consolidated_system_content.push_back(json {
+                {"text", message.at("content")},
+                {"type", "text"},
+            });
+        } else if (message.contains("content") && message.at("content").is_array()) {
+            for (const json & content_part : message.at("content")) {
+                consolidated_system_content.push_back(content_part);
+            }
+        }
+    }
+    if (!consolidated_system_content.empty()) {
+        json consolidated_content = consolidated_system_content;
+        if (consolidated_system_content.size() == 1 &&
+            consolidated_system_content[0].value("type", "") == "text" &&
+            consolidated_system_content[0].contains("text") &&
+            consolidated_system_content[0].at("text").is_string()) {
+            consolidated_content = consolidated_system_content[0].at("text");
+        }
+        non_system_messages.insert(non_system_messages.begin(), json {
+            {"role", "system"},
+            {"content", consolidated_content},
+        });
+    }
+    chatcmpl_messages = std::move(non_system_messages);
 
     chatcmpl_body["messages"] = chatcmpl_messages;
 

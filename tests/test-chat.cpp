@@ -2006,6 +2006,114 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(false, result.contains("tools"));
     }
+
+    // Test native Codex rollout items survive provider migration without
+    // forwarding opaque provider state or stale tool registration records.
+    {
+        json input = json::parse(R"({
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": []
+                },
+                {
+                    "type": "compaction",
+                    "encrypted_content": "opaque"
+                },
+                {
+                    "type": "reasoning",
+                    "content": null,
+                    "encrypted_content": "opaque",
+                    "summary": [
+                        {"type": "summary_text", "text": "First summary."},
+                        {"type": "summary_text", "text": "Second summary."}
+                    ]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_custom",
+                    "name": "exec",
+                    "input": "text(true);",
+                    "status": "completed"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_custom",
+                    "output": "true"
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "namespace_result",
+                    "name": "send_message",
+                    "namespace": "collaboration",
+                    "output": [{"type": "input_text", "text": "delivered"}]
+                },
+                {
+                    "type": "reasoning",
+                    "content": null,
+                    "encrypted_content": "opaque",
+                    "summary": []
+                }
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+        json expected = json::parse(R"([
+            {
+                "role": "assistant",
+                "content": [],
+                "reasoning_content": "First summary.\nSecond summary.",
+                "tool_calls": [{
+                    "function": {
+                        "arguments": "{\"input\":\"text(true);\"}",
+                        "name": "exec"
+                    },
+                    "id": "call_custom",
+                    "type": "function"
+                }]
+            },
+            {
+                "content": "true",
+                "role": "tool",
+                "tool_call_id": "call_custom"
+            },
+            {
+                "content": [{"type": "text", "text": "delivered"}],
+                "role": "tool",
+                "tool_call_id": "namespace_result"
+            }
+        ])");
+        assert_equals(expected.dump(), result.at("messages").dump());
+    }
+
+    // Test interleaved native developer messages are consolidated into one
+    // leading system message for templates that reject later system roles.
+    {
+        json input = json::parse(R"({
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "First instruction."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First turn."}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First answer."}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Later instruction."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Current turn."}]}
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+        json expected = json::parse(R"([
+            {"role": "system", "content": [
+                {"text": "First instruction.", "type": "text"},
+                {"text": "Later instruction.", "type": "text"}
+            ]},
+            {"role": "user", "content": [{"text": "First turn.", "type": "text"}]},
+            {"role": "assistant", "content": [{"text": "First answer.", "type": "text"}]},
+            {"role": "user", "content": [{"text": "Current turn.", "type": "text"}]}
+        ])");
+        assert_equals(expected.dump(), result.at("messages").dump());
+    }
 }
 
 // Shared LFM2 parser cases - all variants use one output format and parser

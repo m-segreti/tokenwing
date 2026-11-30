@@ -8,6 +8,9 @@ if not defined MODEL_FILE set "MODEL_FILE=Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenw
 if not defined MMPROJ_FILE set "MMPROJ_FILE=mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 if not defined HOST_PORT set "HOST_PORT=8084"
 if not defined USE_CONTROL_SIDECARS set "USE_CONTROL_SIDECARS=1"
+if not defined IMAGE set "IMAGE=morrigan/tokenwing:c702b7e-cuda13-sm86"
+if not defined CONTEXT_SIZE set "CONTEXT_SIZE=196608"
+if not defined KV_CACHE_TYPE set "KV_CACHE_TYPE=q4_0"
 
 if "%USE_CONTROL_SIDECARS%"=="1" (
   set "SIDECAR_ARGS=--moe-stream-vram-experts-file /models/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json --moe-stream-correction /models/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction"
@@ -39,7 +42,7 @@ docker run -d ^
   --health-timeout 10s ^
   --health-retries 120 ^
   --health-start-period 30m ^
-  morrigan/tokenwing:c702b7e-cuda13-sm86 ^
+  %IMAGE% ^
   -m /models/%MODEL_FILE% ^
   --mmproj /models/%MMPROJ_FILE% ^
   --no-mmproj-offload ^
@@ -47,9 +50,9 @@ docker run -d ^
   --load-mode dio ^
   -fit off ^
   -ngl 99 ^
-  -c 131072 ^
-  -ctk q8_0 ^
-  -ctv q8_0 ^
+  -c %CONTEXT_SIZE% ^
+  -ctk %KV_CACHE_TYPE% ^
+  -ctv %KV_CACHE_TYPE% ^
   -np 1 ^
   -t 8 ^
   -tb 15 ^
